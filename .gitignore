@@ -1,0 +1,40 @@
+# Python/runtime
+.photo_env/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Model/download caches
+.model_cache/
+.cache/
+
+# Local data and private references
+wechat_decoded*/
+gcy/
+wrong/
+refs/
+data/
+*.zip
+*.7z
+*.rar
+
+# Generated outputs
+runs/
+photo_workflow_output*/
+target_face_matches/
+gcy_target_cache*/
+gcy_target_matches*/
+*_smoke*/
+archive/
+
+# Logs and reports generated during review runs
+*.log
+review_ui*.log
+review_ui*.err.log
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
