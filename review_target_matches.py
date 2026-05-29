@@ -2,14 +2,12 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import hashlib
 import html
 import io
 import json
 import mimetypes
 import os
-import shutil
 import sys
 import time
 from collections import Counter
@@ -21,9 +19,20 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from PIL import Image, ImageDraw, ImageFile, ImageOps, UnidentifiedImageError
 
-ImageFile.LOAD_TRUNCATED_IMAGES = True
+from photo_sieve.utils import (
+    SUPPORTED_EXTS,
+    float_value,
+    image_files,
+    int_value,
+    materialize,
+    parse_json_value,
+    read_csv,
+    read_json,
+    row_key,
+    safe_output_name as shared_safe_output_name,
+)
 
-SUPPORTED_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 
 def parse_args() -> argparse.Namespace:
@@ -69,46 +78,8 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def read_csv(path: Path) -> list[dict[str, str]]:
-    with path.open("r", encoding="utf-8-sig", newline="") as fh:
-        return list(csv.DictReader(fh))
-
-
-def read_json(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        return {}
-    with path.open("r", encoding="utf-8") as fh:
-        return json.load(fh)
-
-
-def parse_json_value(value: str | None, fallback: Any) -> Any:
-    if not value:
-        return fallback
-    try:
-        return json.loads(value)
-    except json.JSONDecodeError:
-        return fallback
-
-
 def safe_output_name(rel_path: str) -> str:
-    candidate = rel_path.replace("/", "__").replace("\\", "__")
-    candidate = "".join(ch if ch.isalnum() or ch in "._-+" else "_" for ch in candidate)
-    if len(candidate) <= 160:
-        return candidate
-    digest = hashlib.sha1(rel_path.encode("utf-8")).hexdigest()[:12]
-    suffix = Path(candidate).suffix
-    stem = Path(candidate).stem[-100:]
-    return f"{digest}_{stem}{suffix}"
-
-
-def materialize(src: Path, dest: Path) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.exists():
-        return
-    try:
-        os.link(src, dest)
-    except OSError:
-        shutil.copy2(src, dest)
+    return shared_safe_output_name(rel_path, max_len=160, stem_tail=100)
 
 
 def unlink_if_exists(path: Path) -> None:
@@ -119,20 +90,6 @@ def unlink_if_exists(path: Path) -> None:
         pass
 
 
-def image_files(root: Path) -> list[Path]:
-    if not root or not root.exists():
-        return []
-    return [
-        path
-        for path in sorted(root.rglob("*"))
-        if path.is_file() and path.suffix.lower() in SUPPORTED_EXTS
-    ]
-
-
-def row_key(row: dict[str, Any]) -> str:
-    return str(row.get("rel_path") or row.get("path") or "")
-
-
 def key_stem(value: Any) -> str:
     text = str(value or "")
     if not text:
@@ -140,22 +97,8 @@ def key_stem(value: Any) -> str:
     return Path(text.replace("\\", "/")).stem.lower()
 
 
-def float_value(value: Any) -> float:
-    try:
-        return float(value or 0.0)
-    except (TypeError, ValueError):
-        return 0.0
-
-
 def score_value(row: dict[str, Any]) -> float:
     return float_value(row.get("match_score") or row.get("best_similarity"))
-
-
-def int_value(value: Any) -> int:
-    try:
-        return int(float(value or 0))
-    except (TypeError, ValueError):
-        return 0
 
 
 def ps_quote(path: Path | str) -> str:
@@ -201,13 +144,16 @@ class ReviewState:
         self.labels_path = self.learning_root / "review_labels.jsonl"
         self.positive_faces = self.learning_root / "positive_faces"
         self.negative_faces = self.learning_root / "negative_faces"
+        self.weak_positive_faces = self.learning_root / "weak_positive_faces"
         self.positive_images = self.learning_root / "positive_images"
         self.negative_images = self.learning_root / "negative_images"
+        self.weak_positive_images = self.learning_root / "weak_positive_images"
         self.active_positive = self.learning_root / "active_positive_refs"
         self.active_negative = self.learning_root / "active_negative_refs"
         self.junk_faces = self.learning_root / "global_junk_faces"
         self.junk_images = self.learning_root / "global_junk_images"
         self.active_junk = self.learning_root / "global_junk_refs"
+        self.target_config = self.learning_root / "target_search_config.json"
 
         positive_root = args.positive_root
         if positive_root is None and self.summary.get("target_face_dir"):
@@ -259,8 +205,10 @@ class ReviewState:
             self.learning_root,
             self.positive_faces,
             self.negative_faces,
+            self.weak_positive_faces,
             self.positive_images,
             self.negative_images,
+            self.weak_positive_images,
             self.active_positive,
             self.active_negative,
             self.junk_faces,
@@ -351,6 +299,8 @@ class ReviewState:
                 "face": self.positive_faces / f"{base}.jpg",
                 "image": self.positive_images / f"{base}{self.source_path(row).suffix.lower() or '.jpg'}",
                 "active": self.active_positive / f"review__{base}.jpg",
+                "weak_face": self.weak_positive_faces / f"weak__{base}.jpg",
+                "weak_image": self.weak_positive_images / f"weak__{base}{self.source_path(row).suffix.lower() or '.jpg'}",
             }
         return {
             "face": self.negative_faces / f"{base}.jpg",
@@ -585,6 +535,10 @@ class ReviewState:
                 materialize(crop_path, paths["active"])
                 stats["positive_active"] += 1
             else:
+                materialize(crop_path, paths["weak_face"])
+                src = self.source_path(row)
+                if src.exists():
+                    materialize(src, paths["weak_image"])
                 stats["positive_skipped"] += 1
                 for reason in reasons:
                     stats[f"skip_{reason}"] += 1
@@ -675,8 +629,16 @@ class ReviewState:
                     event["positive_ref_reasons"] = reasons
                     event["positive_ref_metrics"] = metrics
                     if accepted:
+                        event["positive_ref_type"] = "strong_positive"
                         materialize(paths["face"], paths["active"])
                         event["active_ref"] = str(paths["active"])
+                    else:
+                        event["positive_ref_type"] = "weak_positive"
+                        materialize(paths["face"], paths["weak_face"])
+                        event["weak_face_crop"] = str(paths["weak_face"])
+                        if src.exists():
+                            materialize(src, paths["weak_image"])
+                            event["weak_image_copy"] = str(paths["weak_image"])
             event["image_copy"] = str(paths["image"])
             event["crop_ok"] = crop_ok
             if label == "wrong" and not crop_ok:
@@ -684,6 +646,7 @@ class ReviewState:
                 event["negative_ref_reasons"] = ["crop_failed"]
             if label == "correct" and not crop_ok:
                 event["positive_ref_accepted"] = False
+                event["positive_ref_type"] = "weak_positive"
                 event["positive_ref_reasons"] = ["crop_failed"]
             self.labels[key] = event
             self.effective_labels[key] = event
@@ -743,6 +706,11 @@ class ReviewState:
             if self.active_junk.exists()
             else 0
         )
+        weak_positive = (
+            sum(1 for path in self.weak_positive_faces.glob("*") if path.is_file())
+            if self.weak_positive_faces.exists()
+            else 0
+        )
         return {
             "total": len(candidate_rows),
             "high": sum(1 for row in candidate_rows if row.get("bucket") == "high_confidence"),
@@ -755,6 +723,7 @@ class ReviewState:
             "active_positive": active_positive,
             "active_negative": active_negative,
             "active_junk": active_junk,
+            "weak_positive": weak_positive,
         }
 
     def infer_input_root(self) -> Path | None:
@@ -801,6 +770,8 @@ class ReviewState:
                 "--batch-size 64",
             ]
         )
+        if self.target_config.exists():
+            parts.extend(["--target-config", ps_quote(self.target_config)])
         return " ".join(parts)
 
 
@@ -948,6 +919,7 @@ def render_page(state: ReviewState, query: dict[str, list[str]]) -> bytes:
       <span class="pill">待审 {stats["pending"]}</span>
       <span class="pill">低优先待审 {stats["low_priority_pending"]}</span>
       <span class="pill">正例库 {stats["active_positive"]}</span>
+      <span class="pill">弱正例 {stats["weak_positive"]}</span>
       <span class="pill">反例库 {stats["active_negative"]}</span>
       <span class="pill">废弃库 {stats["active_junk"]}</span>
     </div>

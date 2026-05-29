@@ -5,34 +5,16 @@ import argparse
 import csv
 import hashlib
 import json
-import os
 import shutil
 from pathlib import Path
 from typing import Any
 
+from photo_sieve.utils import materialize as shared_materialize
+from photo_sieve.utils import read_jsonl, row_key
+
 
 FINAL_BUCKETS = {"high_confidence"}
 REVIEW_CANDIDATE_BUCKETS = {"review", "low_priority_review"}
-
-
-def read_jsonl(path: Path) -> list[dict[str, Any]]:
-    if not path.exists():
-        return []
-    rows: list[dict[str, Any]] = []
-    with path.open("r", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rows.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-    return rows
-
-
-def row_key(row: dict[str, Any]) -> str:
-    return str(row.get("rel_path") or row.get("path") or "")
 
 
 def effective_labels(labels_path: Path) -> dict[str, dict[str, Any]]:
@@ -82,19 +64,6 @@ def safe_output_name(rel_path: str, source: Path) -> str:
     if len(stem) > 120:
         stem = stem[-120:]
     return f"{digest}__{stem}{suffix}"
-
-
-def materialize(src: Path, dest: Path, action: str) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.exists():
-        dest.unlink()
-    if action == "hardlink":
-        try:
-            os.link(src, dest)
-            return
-        except OSError:
-            pass
-    shutil.copy2(src, dest)
 
 
 def add_candidate(
@@ -170,7 +139,7 @@ def export_matches(args: argparse.Namespace) -> dict[str, Any]:
         src = Path(item["source"])
         out_name = safe_output_name(str(item["rel_path"]), src)
         dest = output / out_name
-        materialize(src, dest, args.action)
+        shared_materialize(src, dest, args.action, replace=True)
         manifest_rows.append(
             {
                 "rel_path": item["rel_path"],

@@ -7,15 +7,14 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from photo_workflow import (
-    load_jsonl_cache,
-    open_pil,
-    phash64,
+from photo_sieve.target_scoring import (
     target_face_quality_weight,
     target_low_priority_filter_reasons,
     target_positive_match_score,
     weighted_topk_similarity,
 )
+from photo_sieve.utils import load_jsonl_cache, open_pil
+from photo_workflow import apply_target_config, phash64
 
 
 def target_args(**overrides: object) -> Namespace:
@@ -73,6 +72,29 @@ def test_phash64_returns_stable_hex_and_integer():
 
     assert len(hex_value) == 16
     assert int(hex_value, 16) == int_value
+
+
+def test_apply_target_config_reads_calibrated_thresholds(tmp_path):
+    config_path = tmp_path / "target_search_config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "target_args": {
+                    "target_high_threshold": 0.71,
+                    "target_review_threshold": 0.63,
+                    "ignored": "value",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    args = Namespace(target_config=config_path, target_high_threshold=0.56, target_review_threshold=0.48)
+
+    apply_target_config(args)
+
+    assert args.target_high_threshold == 0.71
+    assert args.target_review_threshold == 0.63
+    assert args.applied_target_config == str(config_path)
 
 
 def test_weighted_topk_similarity_prefers_nearest_references():

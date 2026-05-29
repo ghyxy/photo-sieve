@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import math
 import time
@@ -12,8 +11,21 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image, ImageFile, ImageOps, UnidentifiedImageError
+from PIL import ImageFile, UnidentifiedImageError
 from tqdm import tqdm
+
+from photo_sieve.utils import (
+    append_jsonl,
+    float_value,
+    int_value,
+    load_jsonl_cache,
+    open_pil,
+    parse_json_value,
+    read_csv,
+    row_key,
+    stat_key,
+    write_csv,
+)
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
@@ -54,44 +66,6 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def read_csv(path: Path) -> list[dict[str, str]]:
-    with path.open("r", encoding="utf-8-sig", newline="") as fh:
-        return list(csv.DictReader(fh))
-
-
-def write_csv(path: Path, rows: list[dict[str, Any]], fields: list[str]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8-sig", newline="") as fh:
-        writer = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(rows)
-
-
-def append_jsonl(path: Path, item: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n")
-
-
-def load_jsonl_cache(path: Path, rebuild: bool) -> dict[str, dict[str, Any]]:
-    if rebuild or not path.exists():
-        return {}
-    cache: dict[str, dict[str, Any]] = {}
-    with path.open("r", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                item = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            key = str(item.get("cache_key") or "")
-            if key:
-                cache[key] = item
-    return cache
-
-
 def load_labels(path: Path) -> dict[str, dict[str, Any]]:
     labels: dict[str, dict[str, Any]] = {}
     if not path.exists():
@@ -126,33 +100,6 @@ def default_learning_root(root: Path, target_output: Path) -> Path:
     return direct
 
 
-def row_key(row: dict[str, Any]) -> str:
-    return str(row.get("rel_path") or row.get("path") or "")
-
-
-def parse_json_value(value: str | None, fallback: Any) -> Any:
-    if not value:
-        return fallback
-    try:
-        return json.loads(value)
-    except json.JSONDecodeError:
-        return fallback
-
-
-def float_value(value: Any) -> float:
-    try:
-        return float(value or 0.0)
-    except (TypeError, ValueError):
-        return 0.0
-
-
-def int_value(value: Any) -> int:
-    try:
-        return int(float(value or 0))
-    except (TypeError, ValueError):
-        return 0
-
-
 def source_path(row: dict[str, Any]) -> Path:
     for key in ["path", "source_path", "decoded_path"]:
         value = str(row.get(key) or "")
@@ -163,19 +110,8 @@ def source_path(row: dict[str, Any]) -> Path:
     return Path(str(row.get("path") or ""))
 
 
-def stat_key(path: Path) -> str:
-    st = path.stat()
-    return f"{path.resolve()}|{st.st_size}|{st.st_mtime_ns}"
-
-
 def clip_cache_key(path: Path, args: argparse.Namespace) -> str:
     return f"{stat_key(path)}|context_clip|{args.clip_model}|{args.clip_pretrained}|v1"
-
-
-def open_pil(path: Path) -> Image.Image:
-    img = Image.open(path)
-    img = ImageOps.exif_transpose(img)
-    return img.convert("RGB")
 
 
 def get_device(args: argparse.Namespace) -> str:

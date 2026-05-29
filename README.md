@@ -22,11 +22,13 @@ uploading photos to cloud services.
 photo_workflow.py             Main workflow and target-search CLI.
 photo_workflow_gui.py         Local web GUI that orchestrates the workflow.
 review_target_matches.py      Local review UI and active-learning ref rebuild logic.
+calibration_report.py         Score/threshold calibration report from reviewed labels.
 export_target_results.py      Exports final target-person photos into one folder.
 clean_generated_data.py       Cleans generated runs, caches, and learning data for reuse.
 migrate_target_cache.py       Cache migration helper after moving/renaming input trees.
 context_smoothing_eval.py     Experimental event/context smoothing evaluator.
 query_tree.py                 Optional helper for parsing old tree-list exports.
+photo_sieve/                  Shared utility, scoring, and calibration modules.
 requirements-cpu.txt          CPU-only Python dependency set.
 requirements-win-gpu.txt      Windows NVIDIA/DirectML dependency set used by this project.
 requirements-dev.txt          Lightweight development/test dependencies.
@@ -34,6 +36,7 @@ scripts/
   setup_windows.ps1           Creates `.photo_env` and installs dependencies.
   start_gui.ps1               Starts the workflow GUI.
   run_target_search.ps1       Re-runs target search with the current reusable layout.
+  calibration_report.ps1      Builds a score calibration report from review labels.
   export_final_matches.ps1    Exports final target-person photos.
   clean_generated_data.ps1    Cleans generated data after explicit confirmation.
   start_review_ui.ps1         Starts the local review web UI.
@@ -107,7 +110,8 @@ http://127.0.0.1:7859/
 
 The GUI keeps the command-line tools as the source of truth. It can run target search, start
 or stop the review UI, rebuild active positive/negative refs from labels, export final matches,
-and clear generated data after a confirmation prompt. The review UI still opens as its own page.
+build/apply a calibration report, and clear generated data after a confirmation prompt. The
+review UI still opens as its own page.
 
 The config panel is split by responsibility:
 
@@ -118,7 +122,8 @@ The config panel is split by responsibility:
 
 For a fresh project, only the required inputs normally need manual selection. After active
 learning starts, the GUI automatically prefers `Learning Store/active_positive_refs` over the
-initial target folder.
+initial target folder. If `Learning Store/target_search_config.json` exists, target search also
+uses the calibrated thresholds from that file automatically.
 
 ## Target-Person Retrieval
 
@@ -191,6 +196,45 @@ reference set, clean generated data first:
 The cleanup removes generated runs, target-search outputs, review learning data, final exports,
 and legacy generated target directories. It does not remove input images, `gcy`, `wrong`,
 `.photo_env`, or `.model_cache`.
+
+## Calibration
+
+Use reviewed labels to understand which score thresholds are actually reliable:
+
+```powershell
+.\scripts\calibration_report.ps1
+.\scripts\calibration_report.ps1 -ApplyConfig
+```
+
+The report is written by default to:
+
+```text
+runs/wechat_decoded2/gcy_target_matches_hardneg/calibration_report/
+```
+
+It includes labeled rows, score bins, threshold precision/recall, and a JSON summary with a
+high-precision threshold recommendation. The GUI's `Apply Calibration` button writes the
+recommended target-search thresholds to:
+
+```text
+gcy_target_matches_insightface/review_learning/target_search_config.json
+```
+
+The next `Run Target Search` uses that config automatically. The current reviewed labels suggest
+`target_high_threshold=0.73` and `target_review_threshold=0.67`, which favors fewer manual review
+items while keeping the high-confidence bucket very precise.
+
+## Learning Store Layers
+
+Human review is split into learning layers:
+
+- Strong positives: clear enough correct face crops; these enter `active_positive_refs`.
+- Weak positives: true matches that are blurry, tiny, side/back views, crowded, or low-margin;
+  they stay reviewed-correct for final export but do not train the next search.
+- Hard negatives: clear wrong-person crops similar enough to the target; these enter
+  `active_negative_refs`.
+- Global junk: wrong labels with tiny/blurry/crowded unusable crops; these enter
+  `global_junk_refs`.
 
 ## Review UI
 

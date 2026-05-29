@@ -179,6 +179,10 @@ class GuiConfig:
     def final_output_path(self) -> Path:
         return resolve_path(self.final_output)
 
+    @property
+    def calibration_config_path(self) -> Path:
+        return self.learning_path / "target_search_config.json"
+
     def effective_positive_refs(self) -> Path:
         active = self.active_positive_refs
         return active if has_image_files(active) else resolve_path(self.initial_positive_refs)
@@ -361,6 +365,8 @@ def build_target_search_command(config: GuiConfig) -> list[str]:
     negative_refs = config.effective_negative_refs()
     if negative_refs is not None:
         command.extend(["--target-negative-face-dir", str(negative_refs)])
+    if config.calibration_config_path.exists():
+        command.extend(["--target-config", str(config.calibration_config_path)])
     return command
 
 
@@ -391,6 +397,35 @@ def build_export_final_command(config: GuiConfig) -> list[str]:
     ]
 
 
+def build_calibration_report_command(config: GuiConfig) -> list[str]:
+    return [
+        str(python_exe()),
+        str(ROOT / "calibration_report.py"),
+        "--target-output",
+        str(config.target_output),
+        "--learning-root",
+        str(config.learning_path),
+        "--output-dir",
+        str(config.target_output / "calibration_report"),
+    ]
+
+
+def build_apply_calibration_command(config: GuiConfig) -> list[str]:
+    return [
+        str(python_exe()),
+        str(ROOT / "calibration_report.py"),
+        "--target-output",
+        str(config.target_output),
+        "--learning-root",
+        str(config.learning_path),
+        "--output-dir",
+        str(config.target_output / "calibration_report"),
+        "--apply-config",
+        "--config-output",
+        str(config.calibration_config_path),
+    ]
+
+
 def build_clean_generated_command(config: GuiConfig) -> list[str]:
     return [
         str(python_exe()),
@@ -411,6 +446,7 @@ def build_clean_generated_command(config: GuiConfig) -> list[str]:
 
 def summary_for(config: GuiConfig) -> dict[str, Any]:
     summary = read_json(config.target_output / "target_search_summary.json")
+    calibration_config = read_json(config.calibration_config_path)
     return {
         "input_exists": config.input_path.exists(),
         "positive_refs": count_files(config.effective_positive_refs()),
@@ -419,6 +455,7 @@ def summary_for(config: GuiConfig) -> dict[str, Any]:
         "active_negative_refs": count_files(config.active_negative_refs),
         "final_matches": count_image_files(config.final_output_path),
         "target_summary": summary,
+        "calibration_config": calibration_config,
     }
 
 
@@ -488,6 +525,10 @@ def render_page(state: GuiState, notice: str = "") -> str:
     config, current_job, history, review_running, review_lines = state.snapshot()
     data = summary_for(config)
     target_summary = data["target_summary"]
+    calibration_config = data["calibration_config"]
+    calibration_args = calibration_config.get("target_args") if isinstance(calibration_config, dict) else {}
+    if not isinstance(calibration_args, dict):
+        calibration_args = {}
     job_lines = current_job.lines[-160:] if current_job and current_job.lines else []
     running = bool(current_job and current_job.running)
     review_url = f"http://127.0.0.1:{config.review_port}/"
@@ -532,6 +573,11 @@ def render_page(state: GuiState, notice: str = "") -> str:
     low = target_summary.get("low_priority_review_matches", "-")
     filtered_low = target_summary.get("filtered_low_priority_matches", "-")
     score_mode = (target_summary.get("score") or {}).get("mode", "-")
+    calibration_label = (
+        f"high {calibration_args.get('target_high_threshold')} / review {calibration_args.get('target_review_threshold')}"
+        if calibration_args
+        else "not applied"
+    )
     readiness_rows = "\n".join(
         "<tr>"
         f"<td>{html.escape(name)}</td>"
@@ -638,10 +684,13 @@ def render_page(state: GuiState, notice: str = "") -> str:
         <div class="pathline">Negative refs: {html.escape(rel_or_abs(config.effective_negative_refs() or Path('none')))}</div>
         <div class="pathline">Target output: {html.escape(rel_or_abs(config.target_output))}</div>
         <div class="pathline">Score mode: {html.escape(str(score_mode))}</div>
+        <div class="pathline">Calibration: {html.escape(calibration_label)}</div>
         <div class="actions">
           <button name="action" value="run_target" {"disabled" if running else ""}>Run Target Search</button>
           <button class="secondary" name="action" value="rebuild_refs" {"disabled" if running else ""}>Rebuild Refs</button>
           <button class="secondary" name="action" value="export_final" {"disabled" if running else ""}>Export Final Matches</button>
+          <button class="secondary" name="action" value="calibration_report" {"disabled" if running else ""}>Calibration Report</button>
+          <button class="secondary" name="action" value="apply_calibration" {"disabled" if running else ""}>Apply Calibration</button>
           <button class="secondary" name="action" value="start_review">Start Review UI</button>
           <button class="warn" name="action" value="stop_review">Stop Review UI</button>
           <button class="warn" name="action" value="clear_generated" {"disabled" if running else ""}>Clear Generated Data</button>
@@ -656,6 +705,7 @@ def render_page(state: GuiState, notice: str = "") -> str:
           {metric("neg refs", data["negative_refs"])}
           {metric("active pos", data["active_positive_refs"])}
           {metric("final imgs", data["final_matches"])}
+          {metric("calibration", "on" if calibration_args else "off")}
         </div>
         <table>
           <thead><tr><th>Item</th><th>Status</th><th>Detail</th><th>Path</th></tr></thead>
@@ -744,6 +794,10 @@ class GuiHandler(BaseHTTPRequestHandler):
             ok, message = state.start_job("rebuild active refs", build_rebuild_refs_command(config))
         elif action == "export_final":
             ok, message = state.start_job("export final matches", build_export_final_command(config))
+        elif action == "calibration_report":
+            ok, message = state.start_job("calibration report", build_calibration_report_command(config))
+        elif action == "apply_calibration":
+            ok, message = state.start_job("apply calibration", build_apply_calibration_command(config))
         elif action == "start_review":
             ok, message = state.start_review(config)
         elif action == "stop_review":

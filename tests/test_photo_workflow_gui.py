@@ -4,6 +4,8 @@ from PIL import Image
 
 from photo_workflow_gui import (
     GuiConfig,
+    build_apply_calibration_command,
+    build_calibration_report_command,
     build_clean_generated_command,
     build_export_final_command,
     build_target_search_command,
@@ -37,6 +39,10 @@ def test_target_search_command_prefers_active_learning_refs(tmp_path):
     make_image(seed_negative / "wrong.jpg")
     make_image(learning_root / "active_positive_refs" / "pos.jpg")
     make_image(learning_root / "active_negative_refs" / "neg.jpg")
+    (learning_root / "target_search_config.json").write_text(
+        '{"target_args":{"target_high_threshold":0.7}}',
+        encoding="utf-8",
+    )
 
     config = GuiConfig(
         input_dir=str(input_dir),
@@ -56,6 +62,8 @@ def test_target_search_command_prefers_active_learning_refs(tmp_path):
     assert "3" in command
     assert "--batch-size" in command
     assert "11" in command
+    assert "--target-config" in command
+    assert str(learning_root / "target_search_config.json") in command
 
 
 def test_gui_builds_export_and_clean_commands(tmp_path):
@@ -68,11 +76,16 @@ def test_gui_builds_export_and_clean_commands(tmp_path):
 
     export_command = build_export_final_command(config)
     clean_command = build_clean_generated_command(config)
+    calibration_command = build_calibration_report_command(config)
+    apply_command = build_apply_calibration_command(config)
 
     assert "export_target_results.py" in " ".join(export_command)
     assert str(tmp_path / "final") in export_command
     assert "clean_generated_data.py" in " ".join(clean_command)
     assert "DELETE_GENERATED_DATA" in clean_command
+    assert "calibration_report.py" in " ".join(calibration_command)
+    assert "--apply-config" in apply_command
+    assert str(tmp_path / "learning" / "target_search_config.json") in apply_command
 
 
 def test_config_validation_explains_required_directories(tmp_path):

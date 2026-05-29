@@ -134,7 +134,9 @@ the matched face outlined. Clicking `正确` records the image as a true match, 
 automatic positive-learning gate before it can enter
 `review_learning/active_positive_refs`. The gate rejects low-similarity, low-margin, tiny,
 blurry, or crowded crops, so weak but true review items do not poison the positive reference
-pool. Clicking `错误` saves the matched face into `review_learning/active_negative_refs`.
+pool. Those weak true matches are copied to `review_learning/weak_positive_faces` and still
+count as reviewed-correct for final export. Clicking `错误` saves the matched face into
+`review_learning/active_negative_refs` only when it is a useful hard negative.
 The wrong-face path is also gated: clear, target-like wrong faces become hard negatives in
 `active_negative_refs`; tiny, blurry, or crowded wrong samples go to
 `review_learning/global_junk_refs`. Text/chat/screenshot-like context is recorded as a risk
@@ -160,6 +162,7 @@ To rebuild the active reference directories from all prior labels after changing
 - Target-person retrieval: `--target-engine facenet|insightface`, positive references from `gcy`, negative examples from `wrong`, plus filters for text-heavy images, tiny faces, and crowded group photos.
 - InsightFace on Windows: the local environment uses `onnxruntime-directml`, so `--target-engine insightface` can run through DirectML without installing a separate CUDA/cuDNN runtime.
 - Active learning review: `review_target_matches.py` provides a local thumbnail review page, records human labels, and only turns high-quality correct labels into positive face reference crops for the next target search run. Wrong labels are split into hard negatives and global junk.
+- Calibration apply: `calibration_report.py --apply-config` writes reviewed-label threshold recommendations to `review_learning/target_search_config.json`; GUI and rerun commands use it automatically on the next target search.
 - Context smoothing evaluation: `context_smoothing_eval.py` tests event/window-based CLIP image similarity before any context propagation is enabled in the production target-search flow.
 
 ## Review Learnings
@@ -238,7 +241,7 @@ To migrate face-cache rows after moving the input tree:
 To rerun the current target search:
 
 ```powershell
-.\.photo_env\Scripts\python.exe .\photo_workflow.py --input .\wechat_decoded2 --mode target-search --target-engine insightface --target-face-dir .\gcy_target_matches_insightface\review_learning\active_positive_refs --target-negative-face-dir .\gcy_target_matches_insightface\review_learning\active_negative_refs --target-output .\runs\wechat_decoded2\gcy_target_matches_hardneg --output .\runs\wechat_decoded2\gcy_target_cache --scan-workers 8 --batch-size 64
+.\.photo_env\Scripts\python.exe .\photo_workflow.py --input .\wechat_decoded2 --mode target-search --target-engine insightface --target-face-dir .\gcy_target_matches_insightface\review_learning\active_positive_refs --target-negative-face-dir .\gcy_target_matches_insightface\review_learning\active_negative_refs --target-output .\runs\wechat_decoded2\gcy_target_matches_hardneg --output .\runs\wechat_decoded2\gcy_target_cache --scan-workers 8 --batch-size 64 --target-config .\gcy_target_matches_insightface\review_learning\target_search_config.json
 ```
 
 To use the local workflow GUI:
@@ -264,6 +267,20 @@ To export final target-person photos:
 This writes the final union of algorithm high-confidence matches and human-reviewed `correct`
 images to `runs/wechat_decoded2/final_matches`.
 
+To build a calibration report from reviewed labels:
+
+```powershell
+.\scripts\calibration_report.ps1
+.\scripts\calibration_report.ps1 -ApplyConfig
+```
+
+The report helps tune `target-high-threshold`, `target-review-threshold`, and low-priority
+filter settings with precision/recall measured from your own labels. In the GUI, use
+`Apply Calibration` to write the recommendation to
+`gcy_target_matches_insightface/review_learning/target_search_config.json`; the next
+`Run Target Search` uses it automatically. The current reviewed labels recommend
+`target_high_threshold=0.73` and `target_review_threshold=0.67`.
+
 To reset generated data before using a different input set or target-person reference set:
 
 ```powershell
@@ -280,7 +297,8 @@ To open the review UI for only the new/pending items by default:
 As of the latest run, `wechat_decoded2` has 6059 scanned images. Target search produced
 84 high-confidence candidates, 404 main-review candidates, 15 low-priority-review candidates,
 and 1010 filtered-low-priority rows hidden from review. Existing labels leave 0 primary pending
-items and 7 low-priority pending items. The active learning pool has 962 positive refs,
-1041 hard-negative refs, and 264 global-junk refs. Text/chat/screenshot-like context is no
-longer a hard-negative veto; face crop quality, size, crowding, and target similarity decide
-whether a wrong label joins `active_negative_refs`.
+items and 0 low-priority pending items. The active learning pool has 963 positive refs,
+1043 hard-negative refs, 265 global-junk refs, and 289 weak-positive reviewed crops that are
+kept out of the positive learning pool. Text/chat/screenshot-like context is no longer a
+hard-negative veto; face crop quality, size, crowding, and target similarity decide whether a
+wrong label joins `active_negative_refs`.
