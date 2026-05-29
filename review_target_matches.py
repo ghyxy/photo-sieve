@@ -147,6 +147,10 @@ def float_value(value: Any) -> float:
         return 0.0
 
 
+def score_value(row: dict[str, Any]) -> float:
+    return float_value(row.get("match_score") or row.get("best_similarity"))
+
+
 def int_value(value: Any) -> int:
     try:
         return int(float(value or 0))
@@ -371,7 +375,7 @@ class ReviewState:
         metrics = crop_quality(face_path)
         reasons: list[str] = []
         source = event or row
-        similarity = float_value(source.get("best_similarity"))
+        similarity = score_value(source)
         margin = float_value(source.get("match_margin"))
         face_width = float_value(row.get("best_face_width"))
         face_height = float_value(row.get("best_face_height"))
@@ -383,6 +387,7 @@ class ReviewState:
         metrics.update(
             {
                 "best_similarity": similarity,
+                "match_score": similarity,
                 "match_margin": margin,
                 "best_face_width": face_width,
                 "best_face_height": face_height,
@@ -417,7 +422,7 @@ class ReviewState:
         metrics = crop_quality(face_path)
         reasons: list[str] = []
         source = event or row
-        similarity = float_value(source.get("best_similarity"))
+        similarity = score_value(source)
         face_width = float_value(row.get("best_face_width"))
         face_height = float_value(row.get("best_face_height"))
         area_ratio = float_value(row.get("best_face_area_ratio"))
@@ -430,6 +435,7 @@ class ReviewState:
         metrics.update(
             {
                 "best_similarity": similarity,
+                "match_score": similarity,
                 "best_face_width": face_width,
                 "best_face_height": face_height,
                 "best_face_area_ratio": area_ratio,
@@ -635,6 +641,7 @@ class ReviewState:
             "rel_path": row.get("rel_path", ""),
             "bucket": row.get("bucket", ""),
             "best_similarity": float_value(row.get("best_similarity")),
+            "match_score": score_value(row),
             "match_margin": float_value(row.get("match_margin")),
             "best_face_index": int_value(row.get("best_face_index")),
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -711,7 +718,7 @@ class ReviewState:
                 if q in str(row.get("rel_path", "")).lower()
                 or q in str(row.get("reject_reasons", "")).lower()
             ]
-        rows.sort(key=lambda row: float_value(row.get("best_similarity")), reverse=True)
+        rows.sort(key=score_value, reverse=True)
         return rows
 
     def stats(self) -> dict[str, int]:
@@ -868,7 +875,8 @@ def render_page(state: ReviewState, query: dict[str, list[str]]) -> bytes:
               </div>
               <div class="meta">
                 <strong>{html.escape(str(row.get("bucket") or ""))}</strong>
-                <span>sim {html.escape(str(row.get("best_similarity") or ""))}</span>
+                <span>score {html.escape(str(row.get("match_score") or row.get("best_similarity") or ""))}</span>
+                <span>raw {html.escape(str(row.get("best_similarity") or ""))}</span>
                 <span>neg {html.escape(str(row.get("best_negative_similarity") or ""))}</span>
                 <span>margin {html.escape(str(row.get("match_margin") or ""))}</span>
                 <span>faces {html.escape(str(row.get("face_count") or ""))}</span>
@@ -917,7 +925,9 @@ def render_page(state: ReviewState, query: dict[str, list[str]]) -> bytes:
     .ok{{background:#2da44e}}
     .bad{{background:#cf222e}}
     .clear{{background:#6e7781}}
-    .pager{{display:flex;justify-content:center;gap:10px;align-items:center;margin:18px 0}}
+    .pager{{display:flex;justify-content:center;gap:10px;align-items:center;margin:18px 0;flex-wrap:wrap}}
+    .jump-form{{display:flex;gap:6px;align-items:center;margin:0}}
+    .jump-form input{{min-width:74px;width:86px}}
     .command{{margin:18px 0 0;background:#0d1117;color:#c9d1d9;border-radius:8px;padding:12px;overflow:auto;font-family:Consolas,monospace;font-size:12px}}
     .notice{{margin-top:10px;min-height:20px;font-size:13px;color:#57606a}}
     .notice.ok{{color:#1a7f37}}
@@ -961,6 +971,13 @@ def render_page(state: ReviewState, query: dict[str, list[str]]) -> bytes:
       <a class="pill" href="{link_for(page=max(1, page - 1))}">上一页</a>
       <span class="pill">{page} / {total_pages}，当前 {len(page_rows)} / {len(rows)}</span>
       <a class="pill" href="{link_for(page=min(total_pages, page + 1))}">下一页</a>
+      <form class="jump-form" method="get">
+        <input type="hidden" name="bucket" value="{html.escape(bucket)}">
+        <input type="hidden" name="status" value="{html.escape(status)}">
+        <input type="hidden" name="q" value="{html.escape(q)}">
+        <input type="number" name="page" min="1" max="{total_pages}" value="{page}">
+        <button class="clear" type="submit">跳转</button>
+      </form>
     </div>
     <div class="command">{html.escape(command)}</div>
   </main>

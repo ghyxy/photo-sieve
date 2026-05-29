@@ -3,6 +3,7 @@
 .venv/
 venv/
 __pycache__/
+.pytest_cache/
 *.py[cod]
 
 # Model/download caches
@@ -38,3 +39,4 @@ review_ui*.err.log
 Thumbs.db
 .idea/
 .vscode/
+claude-review.txt

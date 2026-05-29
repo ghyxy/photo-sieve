@@ -140,6 +140,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--target-negative-margin", type=float, default=0.06)
     parser.add_argument("--target-negative-veto-margin", type=float, default=0.0)
     parser.add_argument("--target-negative-veto-min-similarity", type=float, default=0.50)
+    parser.add_argument("--target-score-mode", choices=["max", "topk_quality"], default="topk_quality")
+    parser.add_argument("--target-positive-top-k", type=int, default=5)
+    parser.add_argument("--target-topk-blend", type=float, default=0.35)
+    parser.add_argument("--target-quality-penalty", type=float, default=0.03)
+    parser.add_argument("--target-low-priority-min-score", type=float, default=0.52)
+    parser.add_argument("--target-low-priority-min-quality", type=float, default=0.40)
+    parser.add_argument("--target-low-priority-max-negative-gap", type=float, default=0.04)
+    parser.add_argument("--target-low-priority-text-min-quality", type=float, default=0.70)
+    parser.add_argument("--target-low-priority-max-faces", type=int, default=8)
     parser.add_argument("--target-min-face-side-high", type=float, default=90.0)
     parser.add_argument("--target-min-face-area-ratio-high", type=float, default=0.006)
     parser.add_argument("--target-max-screen-score-high", type=float, default=0.22)
@@ -165,13 +174,14 @@ def load_jsonl_cache(path: Path, rebuild: bool) -> dict[str, dict[str, Any]]:
         return {}
     cache: dict[str, dict[str, Any]] = {}
     with path.open("r", encoding="utf-8") as fh:
-        for line in fh:
+        for line_no, line in enumerate(fh, start=1):
             line = line.strip()
             if not line:
                 continue
             try:
                 item = json.loads(line)
-            except json.JSONDecodeError:
+            except json.JSONDecodeError as exc:
+                print(f"[warn] skipped malformed cache line {path}:{line_no}: {exc}", file=sys.stderr)
                 continue
             key = item.get("cache_key")
             if key:
@@ -179,9 +189,30 @@ def load_jsonl_cache(path: Path, rebuild: bool) -> dict[str, dict[str, Any]]:
     return cache
 
 
+class JsonlWriter:
+    def __init__(self, path: Path):
+        self.path = path
+        self._fh: Any = None
+
+    def __enter__(self) -> "JsonlWriter":
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._fh = self.path.open("a", encoding="utf-8")
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._fh is not None:
+            self._fh.close()
+            self._fh = None
+
+    def write(self, item: dict[str, Any]) -> None:
+        if self._fh is None:
+            raise RuntimeError("JsonlWriter is not open")
+        self._fh.write(json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n")
+
+
 def append_jsonl(path: Path, item: dict[str, Any]) -> None:
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n")
+    with JsonlWriter(path) as writer:
+        writer.write(item)
 
 
 def merge_stage_result(rec: dict[str, Any], item: dict[str, Any]) -> None:
@@ -214,9 +245,10 @@ def sha256_file(path: Path) -> str:
 
 
 def open_pil(path: Path) -> Image.Image:
-    img = Image.open(path)
-    img = ImageOps.exif_transpose(img)
-    return img.convert("RGB")
+    with Image.open(path) as img:
+        img.load()
+        img = ImageOps.exif_transpose(img)
+        return img.convert("RGB")
 
 
 def resize_for_analysis(img: Image.Image, max_side: int = 1024) -> Image.Image:
@@ -423,37 +455,58 @@ def scan_images(args: argparse.Namespace) -> list[dict[str, Any]]:
     decoded_dir = args.output / ".cache" / "decoded_wxgf"
     decode_wxgf = not args.no_decode_wxgf
     if pending and worker_count > 1:
-        jobs = (
-            (str(path), str(args.input), needs_screen_score, decode_wxgf, str(decoded_dir), args.ffmpeg)
-            for path in pending
-        )
-        with ProcessPoolExecutor(max_workers=worker_count) as pool:
-            for idx, record in enumerate(
-                tqdm(
-                    pool.map(_process_single_image_star, jobs, chunksize=32),
-                    total=len(pending),
-                    desc="scan/hash/phash",
-                ),
-                start=1,
-            ):
-                append_jsonl(cache_path, record)
+        with ProcessPoolExecutor(max_workers=worker_count) as pool, JsonlWriter(cache_path) as cache_writer:
+            futures = [
+                (
+                    path,
+                    pool.submit(
+                        process_single_image,
+                        str(path),
+                        str(args.input),
+                        needs_screen_score,
+                        decode_wxgf,
+                        str(decoded_dir),
+                        args.ffmpeg,
+                    ),
+                )
+                for path in pending
+            ]
+            for idx, (path, future) in enumerate(tqdm(futures, desc="scan/hash/phash"), start=1):
+                try:
+                    record = future.result()
+                except Exception as exc:
+                    try:
+                        rel_path = str(path.relative_to(args.input))
+                    except ValueError:
+                        rel_path = path.name
+                    record = {
+                        "cache_key": stat_key(path),
+                        "path": str(path),
+                        "source_path": str(path),
+                        "rel_path": rel_path,
+                        "status": "worker_error",
+                        "error": str(exc),
+                    }
+                    print(f"[warn] scan worker failed for {path}: {exc}", file=sys.stderr)
+                cache_writer.write(record)
                 records.append(record)
                 if idx % 100 == 0:
                     write_progress(args, "scan", len(records), len(files))
     else:
-        for idx, path in enumerate(tqdm(pending, desc="scan/hash/phash"), start=1):
-            record = process_single_image(
-                str(path),
-                str(args.input),
-                needs_screen_score,
-                decode_wxgf,
-                str(decoded_dir),
-                args.ffmpeg,
-            )
-            append_jsonl(cache_path, record)
-            records.append(record)
-            if idx % 100 == 0:
-                write_progress(args, "scan", len(records), len(files))
+        with JsonlWriter(cache_path) as cache_writer:
+            for idx, path in enumerate(tqdm(pending, desc="scan/hash/phash"), start=1):
+                record = process_single_image(
+                    str(path),
+                    str(args.input),
+                    needs_screen_score,
+                    decode_wxgf,
+                    str(decoded_dir),
+                    args.ffmpeg,
+                )
+                cache_writer.write(record)
+                records.append(record)
+                if idx % 100 == 0:
+                    write_progress(args, "scan", len(records), len(files))
 
     write_progress(args, "scan", len(records), len(files))
 
@@ -751,30 +804,31 @@ def classify_with_clip(records: list[dict[str, Any]], args: argparse.Namespace) 
             }
             merge_stage_result(rec, result)
             apply_final_category(rec, args)
-            append_jsonl(cache_path, result)
+            cache_writer.write(result)
         batch_tensors.clear()
         batch_records = []
 
-    for rec in tqdm(targets, desc="openclip classify"):
-        cached = cache.get(clip_cache_key(rec, args))
-        if cached:
-            merge_stage_result(rec, cached)
-            apply_final_category(rec, args)
-            continue
-        try:
-            with open_pil(Path(rec["path"])) as img:
-                batch_tensors.append(preprocess(img))
-                batch_records.append(rec)
-        except (OSError, UnidentifiedImageError, ValueError) as exc:
-            rec["clip_label"] = "unknown"
-            rec["clip_reason"] = "clip_decode_error"
-            rec["clip_error"] = str(exc)
-            rec["final_category"] = "unknown"
-            rec["final_reason"] = "clip_decode_error"
-            continue
-        if len(batch_tensors) >= args.batch_size:
-            flush_batch()
-    flush_batch()
+    with JsonlWriter(cache_path) as cache_writer:
+        for rec in tqdm(targets, desc="openclip classify"):
+            cached = cache.get(clip_cache_key(rec, args))
+            if cached:
+                merge_stage_result(rec, cached)
+                apply_final_category(rec, args)
+                continue
+            try:
+                with open_pil(Path(rec["path"])) as img:
+                    batch_tensors.append(preprocess(img))
+                    batch_records.append(rec)
+            except (OSError, UnidentifiedImageError, ValueError) as exc:
+                rec["clip_label"] = "unknown"
+                rec["clip_reason"] = "clip_decode_error"
+                rec["clip_error"] = str(exc)
+                rec["final_category"] = "unknown"
+                rec["final_reason"] = "clip_decode_error"
+                continue
+            if len(batch_tensors) >= args.batch_size:
+                flush_batch()
+        flush_batch()
 
     for rec in records:
         if rec.get("status") == "ok" and rec.get("is_canonical") is not True:
@@ -837,39 +891,40 @@ def run_ocr(records: list[dict[str, Any]], args: argparse.Namespace) -> None:
     ocr = RapidOCR()
 
     targets = [rec for rec in records if needs_ocr(rec, args)]
-    for rec in tqdm(targets, desc="rapidocr"):
-        key = f"{rec['cache_key']}|rapidocr|v1"
-        cached = cache.get(key)
-        if cached:
-            merge_stage_result(rec, cached)
+    with JsonlWriter(cache_path) as cache_writer:
+        for rec in tqdm(targets, desc="rapidocr"):
+            key = f"{rec['cache_key']}|rapidocr|v1"
+            cached = cache.get(key)
+            if cached:
+                merge_stage_result(rec, cached)
+                apply_final_category(rec, args)
+                continue
+            result = {
+                "cache_key": key,
+                "ocr_chars": 0,
+                "ocr_blocks": 0,
+                "ocr_text_sample": "",
+                "ocr_error": "",
+            }
+            try:
+                data = np.fromfile(rec["path"], dtype=np.uint8)
+                img = cv2.imdecode(data, cv2.IMREAD_COLOR)
+                if img is None:
+                    raise ValueError("cv2.imdecode returned None")
+                ocr_result, _ = ocr(img)
+                texts = []
+                if ocr_result:
+                    for item in ocr_result:
+                        if len(item) >= 2 and item[1]:
+                            texts.append(str(item[1]))
+                result["ocr_blocks"] = len(texts)
+                result["ocr_chars"] = sum(len(t) for t in texts)
+                result["ocr_text_sample"] = " ".join(texts[:8])[:300]
+            except Exception as exc:  # OCR should not stop the workflow.
+                result["ocr_error"] = str(exc)
+            merge_stage_result(rec, result)
             apply_final_category(rec, args)
-            continue
-        result = {
-            "cache_key": key,
-            "ocr_chars": 0,
-            "ocr_blocks": 0,
-            "ocr_text_sample": "",
-            "ocr_error": "",
-        }
-        try:
-            data = np.fromfile(rec["path"], dtype=np.uint8)
-            img = cv2.imdecode(data, cv2.IMREAD_COLOR)
-            if img is None:
-                raise ValueError("cv2.imdecode returned None")
-            ocr_result, _ = ocr(img)
-            texts = []
-            if ocr_result:
-                for item in ocr_result:
-                    if len(item) >= 2 and item[1]:
-                        texts.append(str(item[1]))
-            result["ocr_blocks"] = len(texts)
-            result["ocr_chars"] = sum(len(t) for t in texts)
-            result["ocr_text_sample"] = " ".join(texts[:8])[:300]
-        except Exception as exc:  # OCR should not stop the workflow.
-            result["ocr_error"] = str(exc)
-        merge_stage_result(rec, result)
-        apply_final_category(rec, args)
-        append_jsonl(cache_path, result)
+            cache_writer.write(result)
 
     for rec in records:
         if rec.get("status") == "ok" and rec.get("is_canonical") is True:
@@ -914,76 +969,77 @@ def run_face_clustering(records: list[dict[str, Any]], args: argparse.Namespace)
     embeddings: list[np.ndarray] = []
     embedding_refs: list[tuple[dict[str, Any], int]] = []
 
-    for rec in tqdm(baby_records, desc="baby face embedding"):
-        key = (
-            f"{rec['cache_key']}|facenet_vggface2|all_faces|"
-            f"{args.face_max_side}|{args.face_min_prob}|v2"
-        )
-        cached = cache.get(key)
-        if cached:
-            merge_stage_result(rec, cached)
-            for face_idx, item in enumerate(cached.get("face_embeddings") or []):
-                embeddings.append(np.asarray(item, dtype=np.float32))
-                embedding_refs.append((rec, face_idx))
-            continue
+    with JsonlWriter(cache_path) as cache_writer:
+        for rec in tqdm(baby_records, desc="baby face embedding"):
+            key = (
+                f"{rec['cache_key']}|facenet_vggface2|all_faces|"
+                f"{args.face_max_side}|{args.face_min_prob}|v2"
+            )
+            cached = cache.get(key)
+            if cached:
+                merge_stage_result(rec, cached)
+                for face_idx, item in enumerate(cached.get("face_embeddings") or []):
+                    embeddings.append(np.asarray(item, dtype=np.float32))
+                    embedding_refs.append((rec, face_idx))
+                continue
 
-        result = {
-            "cache_key": key,
-            "face_status": "pending",
-            "face_count": 0,
-            "face_valid_count": 0,
-            "face_prob": 0.0,
-            "face_probs": [],
-            "face_boxes": [],
-            "face_embedding": [],
-            "face_embeddings": [],
-            "face_error": "",
-        }
-        try:
-            with open_pil(Path(rec["path"])) as img:
-                face_img = downscale_for_face(img, args.face_max_side)
-                boxes, probs = mtcnn.detect(face_img)
-                if boxes is None or probs is None or len(boxes) == 0:
-                    result["face_status"] = "no_face"
-                else:
-                    valid = [
-                        idx
-                        for idx, prob in enumerate(probs)
-                        if prob is not None and float(prob) >= args.face_min_prob
-                    ]
-                    result["face_count"] = int(len(boxes))
-                    if not valid:
-                        result["face_status"] = "low_confidence_face"
+            result = {
+                "cache_key": key,
+                "face_status": "pending",
+                "face_count": 0,
+                "face_valid_count": 0,
+                "face_prob": 0.0,
+                "face_probs": [],
+                "face_boxes": [],
+                "face_embedding": [],
+                "face_embeddings": [],
+                "face_error": "",
+            }
+            try:
+                with open_pil(Path(rec["path"])) as img:
+                    face_img = downscale_for_face(img, args.face_max_side)
+                    boxes, probs = mtcnn.detect(face_img)
+                    if boxes is None or probs is None or len(boxes) == 0:
+                        result["face_status"] = "no_face"
                     else:
-                        selected_boxes = np.asarray([boxes[idx] for idx in valid])
-                        faces = mtcnn.extract(face_img, selected_boxes, None)
-                        if faces is None or len(faces) == 0:
-                            result["face_status"] = "extract_failed"
+                        valid = [
+                            idx
+                            for idx, prob in enumerate(probs)
+                            if prob is not None and float(prob) >= args.face_min_prob
+                        ]
+                        result["face_count"] = int(len(boxes))
+                        if not valid:
+                            result["face_status"] = "low_confidence_face"
                         else:
-                            face_tensor = faces
-                            if face_tensor.ndim == 3:
-                                face_tensor = face_tensor.unsqueeze(0)
-                            with torch.no_grad():
-                                embs = resnet(face_tensor.to(device)).cpu().numpy().astype(np.float32)
-                            norms = np.linalg.norm(embs, axis=1, keepdims=True)
-                            embs = embs / np.maximum(norms, 1e-12)
-                            selected_probs = [float(probs[idx]) for idx in valid]
-                            result["face_status"] = "ok"
-                            result["face_valid_count"] = int(len(valid))
-                            result["face_prob"] = float(max(selected_probs))
-                            result["face_probs"] = selected_probs
-                            result["face_boxes"] = selected_boxes.astype(float).tolist()
-                            result["face_embedding"] = embs[0].tolist()
-                            result["face_embeddings"] = [emb.tolist() for emb in embs]
-                            for face_idx, emb in enumerate(embs):
-                                embeddings.append(emb)
-                                embedding_refs.append((rec, face_idx))
-        except Exception as exc:
-            result["face_status"] = "face_error"
-            result["face_error"] = str(exc)
+                            selected_boxes = np.asarray([boxes[idx] for idx in valid])
+                            faces = mtcnn.extract(face_img, selected_boxes, None)
+                            if faces is None or len(faces) == 0:
+                                result["face_status"] = "extract_failed"
+                            else:
+                                face_tensor = faces
+                                if face_tensor.ndim == 3:
+                                    face_tensor = face_tensor.unsqueeze(0)
+                                with torch.no_grad():
+                                    embs = resnet(face_tensor.to(device)).cpu().numpy().astype(np.float32)
+                                norms = np.linalg.norm(embs, axis=1, keepdims=True)
+                                embs = embs / np.maximum(norms, 1e-12)
+                                selected_probs = [float(probs[idx]) for idx in valid]
+                                result["face_status"] = "ok"
+                                result["face_valid_count"] = int(len(valid))
+                                result["face_prob"] = float(max(selected_probs))
+                                result["face_probs"] = selected_probs
+                                result["face_boxes"] = selected_boxes.astype(float).tolist()
+                                result["face_embedding"] = embs[0].tolist()
+                                result["face_embeddings"] = [emb.tolist() for emb in embs]
+                                for face_idx, emb in enumerate(embs):
+                                    embeddings.append(emb)
+                                    embedding_refs.append((rec, face_idx))
+            except Exception as exc:
+                result["face_status"] = "face_error"
+                result["face_error"] = str(exc)
 
-        merge_stage_result(rec, result)
-        append_jsonl(cache_path, result)
+            merge_stage_result(rec, result)
+            cache_writer.write(result)
 
     if embeddings:
         matrix = np.vstack(embeddings)
@@ -1496,6 +1552,51 @@ def cosine_stats(values: list[float]) -> dict[str, float]:
     }
 
 
+def clamp01(value: float) -> float:
+    return float(max(0.0, min(1.0, value)))
+
+
+def weighted_topk_similarity(values: np.ndarray, top_k: int) -> float:
+    sims = np.asarray(values, dtype=np.float32).reshape(-1)
+    if sims.size == 0:
+        return 0.0
+    k = max(1, min(int(top_k), int(sims.size)))
+    top = np.partition(sims, sims.size - k)[-k:]
+    top = np.sort(top)[::-1]
+    weights = np.arange(k, 0, -1, dtype=np.float32)
+    return float(np.sum(top * weights) / np.sum(weights))
+
+
+def target_face_quality_weight(
+    geom: dict[str, float],
+    face_prob: float,
+    args: argparse.Namespace,
+) -> float:
+    min_side = min(float(geom.get("face_width") or 0.0), float(geom.get("face_height") or 0.0))
+    side_score = clamp01(min_side / max(1.0, float(args.target_min_face_side_high)))
+    area_score = clamp01(
+        float(geom.get("face_area_ratio") or 0.0)
+        / max(1e-9, float(args.target_min_face_area_ratio_high))
+    )
+    prob_floor = target_face_min_prob(args)
+    prob_score = clamp01((float(face_prob or 0.0) - prob_floor) / max(1e-6, 1.0 - prob_floor))
+    return float((0.45 * side_score) + (0.35 * area_score) + (0.20 * prob_score))
+
+
+def target_positive_match_score(
+    best_similarity: float,
+    topk_similarity: float,
+    quality_weight: float,
+    args: argparse.Namespace,
+) -> float:
+    if args.target_score_mode == "max":
+        return float(best_similarity)
+    blend = clamp01(float(args.target_topk_blend))
+    base_score = ((1.0 - blend) * float(best_similarity)) + (blend * float(topk_similarity))
+    quality_penalty = max(0.0, float(args.target_quality_penalty)) * (1.0 - clamp01(quality_weight))
+    return float(base_score - quality_penalty)
+
+
 def target_face_cache_key(rec: dict[str, Any], args: argparse.Namespace) -> str:
     return (
         f"{rec['cache_key']}|target_face|{args.target_engine}|"
@@ -1556,6 +1657,43 @@ def target_reject_reasons(
     return reasons
 
 
+def target_low_priority_filter_reasons(
+    rec: dict[str, Any],
+    face_count: int,
+    geom: dict[str, float],
+    match_score: float,
+    best_similarity: float,
+    positive_topk_similarity: float,
+    best_negative_similarity: float,
+    match_margin: float,
+    face_quality_weight: float,
+    args: argparse.Namespace,
+) -> list[str]:
+    reasons: list[str] = []
+    min_side = min(float(geom.get("face_width") or 0.0), float(geom.get("face_height") or 0.0))
+
+    if match_score < args.target_low_priority_min_score:
+        reasons.append("low_priority_score_too_low")
+    if face_quality_weight < args.target_low_priority_min_quality:
+        reasons.append("low_priority_face_quality_too_low")
+    if min_side < max(48.0, args.target_min_face_side_high * 0.60):
+        reasons.append("low_priority_face_too_small")
+    if float(geom.get("face_area_ratio") or 0.0) < args.target_min_face_area_ratio_high * 0.45:
+        reasons.append("low_priority_face_area_too_small")
+    if face_count > args.target_low_priority_max_faces:
+        reasons.append("low_priority_too_many_faces")
+    if target_text_heavy(rec, args) and face_quality_weight < args.target_low_priority_text_min_quality:
+        reasons.append("low_priority_text_or_screenshot_weak_face")
+    if best_negative_similarity - match_score > args.target_low_priority_max_negative_gap:
+        reasons.append("low_priority_negative_much_closer")
+    if best_negative_similarity >= 0.62 and match_margin < -0.02:
+        reasons.append("low_priority_strong_negative_match")
+    if best_similarity < args.target_low_priority_min_score and positive_topk_similarity < args.target_review_threshold:
+        reasons.append("low_priority_weak_positive_consensus")
+
+    return reasons
+
+
 def write_target_review_html(rows: list[dict[str, Any]], output: Path, sample_limit: int = 80) -> None:
     review = output / "review.html"
     parts = [
@@ -1573,14 +1711,19 @@ def write_target_review_html(rows: list[dict[str, Any]], output: Path, sample_li
     ]
     for bucket in ["high_confidence", "review", "low_priority_review"]:
         bucket_rows = [row for row in rows if row.get("bucket") == bucket]
-        bucket_rows = sorted(bucket_rows, key=lambda row: float(row.get("best_similarity") or 0), reverse=True)
+        bucket_rows = sorted(
+            bucket_rows,
+            key=lambda row: float(row.get("match_score") or row.get("best_similarity") or 0),
+            reverse=True,
+        )
         parts.append(f"<h2>{html.escape(bucket)} ({len(bucket_rows)})</h2><div class='grid'>")
         for row in bucket_rows[:sample_limit]:
             paths = json.loads(str(row.get("output_paths") or "[]"))
             src_path = Path(paths[0]) if paths else Path(str(row.get("path", "")))
             src = os.path.relpath(src_path, output).replace(os.sep, "/")
             caption = html.escape(
-                f"{row.get('best_similarity')} | faces={row.get('face_count')} | {row.get('rel_path')}"
+                f"score={row.get('match_score')} raw={row.get('best_similarity')} "
+                f"| faces={row.get('face_count')} | {row.get('rel_path')}"
             )
             parts.append(f"<figure><img src='{html.escape(src)}'><figcaption>{caption}</figcaption></figure>")
         parts.append("</div>")
@@ -1699,14 +1842,36 @@ def run_target_face_search(records: list[dict[str, Any]], args: argparse.Namespa
                 },
             )
 
+        width = int(rec.get("width") or 0)
+        height = int(rec.get("height") or 0)
         best_similarity = 0.0
+        positive_topk_similarity = 0.0
+        match_score = 0.0
+        face_quality_weight = 0.0
         best_face_index = -1
+        best_ref_index = -1
         if face_embeddings:
             face_matrix = np.vstack(face_embeddings)
             sims = face_matrix @ ref_matrix.T
-            best_flat = int(np.argmax(sims))
-            best_face_index = int(best_flat // sims.shape[1])
-            best_similarity = float(np.max(sims))
+            scored_faces: list[tuple[float, float, float, float, int, int]] = []
+            for face_idx in range(sims.shape[0]):
+                face_sims = sims[face_idx]
+                ref_idx = int(np.argmax(face_sims))
+                raw_best = float(face_sims[ref_idx])
+                topk_similarity = weighted_topk_similarity(face_sims, args.target_positive_top_k)
+                geom_candidate = best_face_geometry(face_boxes, face_idx, width, height)
+                face_prob = float(face_probs[face_idx]) if face_idx < len(face_probs) else 0.0
+                quality_weight = target_face_quality_weight(geom_candidate, face_prob, args)
+                score = target_positive_match_score(raw_best, topk_similarity, quality_weight, args)
+                scored_faces.append((score, raw_best, topk_similarity, quality_weight, face_idx, ref_idx))
+            (
+                match_score,
+                best_similarity,
+                positive_topk_similarity,
+                face_quality_weight,
+                best_face_index,
+                best_ref_index,
+            ) = max(scored_faces, key=lambda item: (item[0], item[1]))
             best_face_embedding = face_matrix[best_face_index]
         else:
             best_face_embedding = None
@@ -1714,27 +1879,43 @@ def run_target_face_search(records: list[dict[str, Any]], args: argparse.Namespa
         best_negative_similarity = 0.0
         if best_face_embedding is not None and negative_matrix is not None:
             best_negative_similarity = float(np.max(best_face_embedding @ negative_matrix.T))
-        match_margin = best_similarity - best_negative_similarity
+        raw_match_margin = best_similarity - best_negative_similarity
+        match_margin = match_score - best_negative_similarity
 
-        width = int(rec.get("width") or 0)
-        height = int(rec.get("height") or 0)
         geom = best_face_geometry(face_boxes, best_face_index, width, height)
         reject_reasons = target_reject_reasons(
             rec, len(face_embeddings), geom, best_negative_similarity, match_margin, args
         )
         learned_negative_veto = (
-            best_similarity >= review_threshold
+            match_score >= review_threshold
             and best_negative_similarity >= args.target_negative_veto_min_similarity
             and match_margin < args.target_negative_veto_margin
         )
         if learned_negative_veto and "learned_negative_veto" not in reject_reasons:
             reject_reasons.append("learned_negative_veto")
+        low_priority_filter_reasons: list[str] = []
+        if learned_negative_veto:
+            low_priority_filter_reasons = target_low_priority_filter_reasons(
+                rec,
+                len(face_embeddings),
+                geom,
+                match_score,
+                best_similarity,
+                positive_topk_similarity,
+                best_negative_similarity,
+                match_margin,
+                face_quality_weight,
+                args,
+            )
 
         bucket = ""
-        if best_similarity >= adaptive_high and not reject_reasons:
+        if match_score >= adaptive_high and not reject_reasons:
             bucket = "high_confidence"
-        elif best_similarity >= review_threshold:
-            bucket = "low_priority_review" if learned_negative_veto else "review"
+        elif match_score >= review_threshold:
+            if learned_negative_veto:
+                bucket = "filtered_low_priority" if low_priority_filter_reasons else "low_priority_review"
+            else:
+                bucket = "review"
 
         row = {
             "rel_path": rec.get("rel_path", ""),
@@ -1743,9 +1924,14 @@ def run_target_face_search(records: list[dict[str, Any]], args: argparse.Namespa
             "decoded_path": rec.get("decoded_path", ""),
             "bucket": bucket,
             "best_similarity": round(best_similarity, 6),
+            "match_score": round(match_score, 6),
+            "positive_topk_similarity": round(positive_topk_similarity, 6),
             "best_negative_similarity": round(best_negative_similarity, 6),
+            "raw_match_margin": round(raw_match_margin, 6),
             "match_margin": round(match_margin, 6),
             "best_face_index": best_face_index,
+            "best_ref_index": best_ref_index,
+            "face_quality_weight": round(face_quality_weight, 6),
             "face_count": len(face_embeddings),
             "best_face_width": round(geom["face_width"], 3),
             "best_face_height": round(geom["face_height"], 3),
@@ -1753,12 +1939,13 @@ def run_target_face_search(records: list[dict[str, Any]], args: argparse.Namespa
             "screen_score": round(float(rec.get("screen_score") or 0.0), 6),
             "text_heavy": target_text_heavy(rec, args),
             "reject_reasons": json.dumps(reject_reasons, ensure_ascii=False),
+            "low_priority_filter_reasons": json.dumps(low_priority_filter_reasons, ensure_ascii=False),
             "face_probs": json.dumps(face_probs, ensure_ascii=False),
             "face_boxes": json.dumps(face_boxes, ensure_ascii=False),
             "face_error": face_error,
             "output_paths": "[]",
         }
-        if bucket:
+        if bucket in {"high_confidence", "review", "low_priority_review"}:
             src = Path(rec["path"])
             out_name = safe_output_name(str(rec.get("rel_path", src.name)))
             dest = output / bucket / out_name
@@ -1776,9 +1963,14 @@ def run_target_face_search(records: list[dict[str, Any]], args: argparse.Namespa
             "decoded_path",
             "bucket",
             "best_similarity",
+            "match_score",
+            "positive_topk_similarity",
             "best_negative_similarity",
+            "raw_match_margin",
             "match_margin",
             "best_face_index",
+            "best_ref_index",
+            "face_quality_weight",
             "face_count",
             "best_face_width",
             "best_face_height",
@@ -1786,6 +1978,7 @@ def run_target_face_search(records: list[dict[str, Any]], args: argparse.Namespa
             "screen_score",
             "text_heavy",
             "reject_reasons",
+            "low_priority_filter_reasons",
             "face_probs",
             "face_boxes",
             "face_error",
@@ -1806,6 +1999,7 @@ def run_target_face_search(records: list[dict[str, Any]], args: argparse.Namespa
     high_count = sum(1 for row in match_rows if row["bucket"] == "high_confidence")
     review_count = sum(1 for row in match_rows if row["bucket"] == "review")
     low_priority_count = sum(1 for row in match_rows if row["bucket"] == "low_priority_review")
+    filtered_low_priority_count = sum(1 for row in match_rows if row["bucket"] == "filtered_low_priority")
     summary = {
         "target_name": args.target_name,
         "target_face_dir": str(args.target_face_dir),
@@ -1821,6 +2015,19 @@ def run_target_face_search(records: list[dict[str, Any]], args: argparse.Namespa
         "high_threshold": round(adaptive_high, 6),
         "review_threshold": round(review_threshold, 6),
         "negative_margin": args.target_negative_margin,
+        "score": {
+            "mode": args.target_score_mode,
+            "positive_top_k": args.target_positive_top_k,
+            "topk_blend": args.target_topk_blend,
+            "quality_penalty": args.target_quality_penalty,
+        },
+        "low_priority_filter": {
+            "min_score": args.target_low_priority_min_score,
+            "min_quality": args.target_low_priority_min_quality,
+            "max_negative_gap": args.target_low_priority_max_negative_gap,
+            "text_min_quality": args.target_low_priority_text_min_quality,
+            "max_faces": args.target_low_priority_max_faces,
+        },
         "high_quality_filters": {
             "min_face_prob": target_face_min_prob(args),
             "min_face_side": args.target_min_face_side_high,
@@ -1833,6 +2040,7 @@ def run_target_face_search(records: list[dict[str, Any]], args: argparse.Namespa
         "high_confidence_matches": high_count,
         "review_matches": review_count,
         "low_priority_review_matches": low_priority_count,
+        "filtered_low_priority_matches": filtered_low_priority_count,
     }
     with (output / "target_search_summary.json").open("w", encoding="utf-8") as fh:
         json.dump(summary, fh, ensure_ascii=False, indent=2)

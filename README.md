@@ -20,15 +20,22 @@ uploading photos to cloud services.
 
 ```text
 photo_workflow.py             Main workflow and target-search CLI.
+photo_workflow_gui.py         Local web GUI that orchestrates the workflow.
 review_target_matches.py      Local review UI and active-learning ref rebuild logic.
+export_target_results.py      Exports final target-person photos into one folder.
+clean_generated_data.py       Cleans generated runs, caches, and learning data for reuse.
 migrate_target_cache.py       Cache migration helper after moving/renaming input trees.
 context_smoothing_eval.py     Experimental event/context smoothing evaluator.
 query_tree.py                 Optional helper for parsing old tree-list exports.
 requirements-cpu.txt          CPU-only Python dependency set.
 requirements-win-gpu.txt      Windows NVIDIA/DirectML dependency set used by this project.
+requirements-dev.txt          Lightweight development/test dependencies.
 scripts/
   setup_windows.ps1           Creates `.photo_env` and installs dependencies.
+  start_gui.ps1               Starts the workflow GUI.
   run_target_search.ps1       Re-runs target search with the current reusable layout.
+  export_final_matches.ps1    Exports final target-person photos.
+  clean_generated_data.ps1    Cleans generated data after explicit confirmation.
   start_review_ui.ps1         Starts the local review web UI.
 PHOTO_WORKFLOW.md             Detailed tuning notes and current operating procedure.
 ```
@@ -84,6 +91,35 @@ On a new machine, copy only the private data you need:
 - Optional wrong-person seed examples into `wrong`, or pass `--target-negative-face-dir <path>`.
 - Optional existing `review_learning` if you want to continue from prior labels.
 
+## Local GUI
+
+Start the workflow dashboard:
+
+```powershell
+.\scripts\start_gui.ps1 -Open
+```
+
+Default URL:
+
+```text
+http://127.0.0.1:7859/
+```
+
+The GUI keeps the command-line tools as the source of truth. It can run target search, start
+or stop the review UI, rebuild active positive/negative refs from labels, export final matches,
+and clear generated data after a confirmation prompt. The review UI still opens as its own page.
+
+The config panel is split by responsibility:
+
+- Required inputs: `Input Photos` and `Initial Target Photos`. Use `Choose` to select them.
+- Optional input: `Seed Wrong Photos`, useful for similar-looking non-target people.
+- Auto-created outputs: `Run Output Root`, `Learning Store`, and `Final Export`.
+- Advanced: scan workers, batch size, and review port.
+
+For a fresh project, only the required inputs normally need manual selection. After active
+learning starts, the GUI automatically prefers `Learning Store/active_positive_refs` over the
+initial target folder.
+
 ## Target-Person Retrieval
 
 First run with initial positive and optional negative refs:
@@ -120,6 +156,42 @@ runs/wechat_decoded2/gcy_target_matches_hardneg/
   target_search_summary.json
 ```
 
+`filtered_low_priority` rows in `target_matches.csv` are candidates that reached the recall
+threshold but looked like obvious low-value misses after learned-negative, face-quality,
+screen/text, crowding, and score-gap checks. They are not shown in the review UI.
+
+## Final Export
+
+Export all final target-person photos into one folder:
+
+```powershell
+.\scripts\export_final_matches.ps1
+```
+
+Default output:
+
+```text
+runs/wechat_decoded2/final_matches/
+```
+
+By default this exports the union of algorithm high-confidence matches and human-reviewed
+`correct` images, while excluding rows reviewed as `wrong`. Main-review and low-priority
+candidates that have not been confirmed are not included.
+
+## Fresh Dataset Cleanup
+
+To reuse the project with a different input photo set or a different initial target-person
+reference set, clean generated data first:
+
+```powershell
+.\scripts\clean_generated_data.ps1 -DryRun
+.\scripts\clean_generated_data.ps1 -Confirm DELETE_GENERATED_DATA
+```
+
+The cleanup removes generated runs, target-search outputs, review learning data, final exports,
+and legacy generated target directories. It does not remove input images, `gcy`, `wrong`,
+`.photo_env`, or `.model_cache`.
+
 ## Review UI
 
 Start the local review page:
@@ -141,7 +213,7 @@ Review guidance:
 - `wrong` adds a clear wrong-person face to the hard-negative pool.
 - Tiny, blurry, or crowded wrong samples go to the global junk pool.
 - `low_priority_review` contains candidates that passed the recall threshold but are closer
-  to learned negatives than positives. Inspect it only when you need maximum recall.
+  to learned negatives than positives and still have enough rescue signal to be worth seeing.
 
 After review, rebuild active refs from labels:
 
@@ -195,3 +267,17 @@ Before committing, check that only code and docs are staged. Do not commit:
 - `.model_cache`
 
 The `.gitignore` file already excludes these paths.
+
+## Development Checks
+
+Install the lightweight test tools when changing code:
+
+```powershell
+.\.photo_env\Scripts\python.exe -m pip install -r .\requirements-dev.txt
+```
+
+Run the fast unit tests:
+
+```powershell
+.\.photo_env\Scripts\python.exe -m pytest
+```

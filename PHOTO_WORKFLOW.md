@@ -211,6 +211,14 @@ Practical rules:
 - The old CLIP baby-photo filtering plus FaceNet clustering path is useful only for coarse organization. Target-person retrieval should use InsightFace + active positive/negative reference directories.
 - Safer cache handling: stage cache keys no longer overwrite the source image cache key.
 - Review support: `review/contact_sheets.html` samples each category and top baby face clusters for quick manual QA.
+- Target-person scoring now keeps the old raw `best_similarity`, but uses `match_score` for
+  bucketing by default. `match_score` blends the best positive ref with a weighted Top-K
+  positive-ref score and a small face-quality penalty. Use `--target-score-mode max` to compare
+  against the old max-similarity decision rule.
+- Low-priority review is now filtered more aggressively. Learned-negative-veto candidates with
+  weak score, poor face quality, tiny face geometry, strong text/screenshot signals, crowded
+  scenes, or a much closer negative match are marked as `filtered_low_priority` in CSV and hidden
+  from the review UI.
 
 ## Current `wechat_decoded2` Run
 
@@ -233,6 +241,36 @@ To rerun the current target search:
 .\.photo_env\Scripts\python.exe .\photo_workflow.py --input .\wechat_decoded2 --mode target-search --target-engine insightface --target-face-dir .\gcy_target_matches_insightface\review_learning\active_positive_refs --target-negative-face-dir .\gcy_target_matches_insightface\review_learning\active_negative_refs --target-output .\runs\wechat_decoded2\gcy_target_matches_hardneg --output .\runs\wechat_decoded2\gcy_target_cache --scan-workers 8 --batch-size 64
 ```
 
+To use the local workflow GUI:
+
+```powershell
+.\scripts\start_gui.ps1 -Open
+```
+
+In the GUI, choose only the required input folders for a fresh project:
+
+- `Input Photos`: the exported photo tree to search.
+- `Initial Target Photos`: clear single-person photos of the target child.
+
+`Seed Wrong Photos` is optional. `Run Output Root`, `Learning Store`, and `Final Export` are
+created automatically unless you choose different locations.
+
+To export final target-person photos:
+
+```powershell
+.\scripts\export_final_matches.ps1
+```
+
+This writes the final union of algorithm high-confidence matches and human-reviewed `correct`
+images to `runs/wechat_decoded2/final_matches`.
+
+To reset generated data before using a different input set or target-person reference set:
+
+```powershell
+.\scripts\clean_generated_data.ps1 -DryRun
+.\scripts\clean_generated_data.ps1 -Confirm DELETE_GENERATED_DATA
+```
+
 To open the review UI for only the new/pending items by default:
 
 ```powershell
@@ -240,10 +278,9 @@ To open the review UI for only the new/pending items by default:
 ```
 
 As of the latest run, `wechat_decoded2` has 6059 scanned images. Target search produced
-88 high-confidence candidates, 466 main-review candidates, and 1197 low-priority-review
-candidates. Existing labels map onto 404 correct and 27 wrong current high/main-review
-candidates, leaving 123 primary pending items: 2 high-confidence and 121 main review.
-The low-priority bucket has 638 pending items. The active learning pool has 954 positive
-refs, 952 hard-negative refs, and 217 global-junk refs. Text/chat/screenshot-like context
-is no longer a hard-negative veto; face crop quality, size, crowding, and target similarity
-decide whether a wrong label joins `active_negative_refs`.
+84 high-confidence candidates, 404 main-review candidates, 15 low-priority-review candidates,
+and 1010 filtered-low-priority rows hidden from review. Existing labels leave 0 primary pending
+items and 7 low-priority pending items. The active learning pool has 962 positive refs,
+1041 hard-negative refs, and 264 global-junk refs. Text/chat/screenshot-like context is no
+longer a hard-negative veto; face crop quality, size, crowding, and target similarity decide
+whether a wrong label joins `active_negative_refs`.
